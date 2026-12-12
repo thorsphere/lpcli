@@ -1,10 +1,14 @@
-// Copyright (c) 2026 thorsphere.
-// All Rights Reserved. Use is governed by the Functional Source License v1.1
-// (FSL-1.1-ALv2) that can be found in the LICENSE file.
+// Required Notice: Copyright (c) 2026 thorsphere (https://thorsphere.com)
+//
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Use is governed by the PolyForm Noncommercial License 1.0.0 that can be
+// found in the LICENSE.md file. Any use not permitted by the license requires a separate license.
+
 package lpcli_test
 
 // Import packages for testing.
 import (
+	"bytes"   // Import the bytes package to capture prompt output.
 	"context" // context
 	"errors"  // errors
 	"fmt"     // fmt
@@ -74,6 +78,24 @@ func TestValidate(t *testing.T) {
 			name:    "duplicate keys after normalization",
 			choices: []lpcli.Choice{{Value: "a", Key: "a"}, {Value: "b", Key: "A"}},
 			wantErr: tserr.DuplicateKey(&tserr.DuplicateKeyArgs{Key: "A", Existing: "a"}),
+		},
+		{ // sigma and final sigma match the same input
+			name:    "duplicate Unicode keys after simple folding",
+			choices: []lpcli.Choice{{Key: "σ"}, {Key: "ς"}},
+			wantErr: tserr.DuplicateKey(&tserr.DuplicateKeyArgs{Key: "ς", Existing: "σ"}),
+		},
+		{ // lowercasing dotted I would report a false collision
+			name:    "dotted I and ASCII i remain distinct",
+			choices: []lpcli.Choice{{Key: "İ"}, {Key: "i"}},
+		},
+		{ // a Unicode alias can collide with another choice's key
+			name:    "Unicode alias collides with another key",
+			choices: []lpcli.Choice{{Key: "σ"}, {Key: "b", Aliases: []string{"ς"}}},
+			wantErr: tserr.DuplicateKey(&tserr.DuplicateKeyArgs{Key: "ς", Existing: "σ"}),
+		},
+		{ // aliases equivalent to their own key remain allowed
+			name:    "Unicode aliases match their own key",
+			choices: []lpcli.Choice{{Key: "σ", Aliases: []string{"Σ", "ς", "ς"}}},
 		},
 		{ // multiple defaults
 			name: "multiple defaults",
@@ -422,6 +444,19 @@ func TestPromptParts(t *testing.T) {
 			wantMsg:  "Apply? [apply/ABORT] (apply=apply changes): ",
 			wantKeys: []string{"apply", "ABORT"},
 		},
+		{ // display casing must not change the meaning of a key
+			name: "preserves spelling when case conversion would change matching",
+			opts: lpcli.SelectOptions{
+				Message: "Continue?",
+				Choices: []lpcli.Choice{
+					{Key: "İ", Label: "dotted"},
+					{Key: "ı", Label: "dotless", IsDefault: true},
+					{Key: "i"},
+				},
+			},
+			wantMsg:  "Continue? [İ/ı/i] (İ=dotted, ı=dotless): ",
+			wantKeys: []string{"İ", "ı", "i"},
+		},
 		{ // single choice renders one key
 			name: "single choice renders one key",
 			opts: lpcli.SelectOptions{
@@ -541,7 +576,7 @@ func TestPromptParts(t *testing.T) {
 
 // TestPrompt verifies Prompt's handling of key, alias and case-insensitive
 // selection, the default choice on empty input, the retry loop for unknown
-// options, and the nil prompter, validation, read and cancellation errors.
+// options, and read errors.
 func TestPrompt(t *testing.T) {
 	// Create a prompt name
 	pn := "lpcli"
@@ -549,14 +584,15 @@ func TestPrompt(t *testing.T) {
 	sharedChoices := []lpcli.Choice{
 		{Value: "apply", Key: "y", Aliases: []string{"yes"}, Label: "apply", IsDefault: true},
 		{Value: "skip", Key: "n", Aliases: []string{"no"}, Label: "skip"},
-		{Value: "edit", Key: "e", Label: "edit"},
+		{Value: "edit", Key: "e"},
 	}
 	// Create the tests
 	tests := []struct {
-		name    string
-		input   io.Reader
-		want    string
-		wantErr error
+		name      string    // The subtest name.
+		input     io.Reader // The prompt input.
+		noDefault bool      // Whether to clear the default choice.
+		want      string    // The expected selection.
+		wantErr   error     // The expected prompt error, if any.
 	}{
 		{ // key selects the choice
 			name:  "key selects the choice",
@@ -609,14 +645,16 @@ func TestPrompt(t *testing.T) {
 			want:  "apply",
 		},
 		{ // empty input without default retries until a match
-			name:  "empty input without default retries until a match",
-			input: sr("\n\ny\n"),
-			want:  "apply",
+			name:      "empty input without default retries until a match",
+			input:     sr("\n\nn\n"),
+			noDefault: true,
+			want:      "skip",
 		},
 		{ // invalid options without default retry until a match
-			name:  "invalid options without default retry until a match",
-			input: sr("a\nb\ne\n"),
-			want:  "edit",
+			name:      "invalid options without default retry until a match",
+			input:     sr("a\nb\ne\n"),
+			noDefault: true,
+			want:      "edit",
 		},
 		{ // eof without input aborts, wrapped as readLine operation
 			name:    "eof without input aborts",
@@ -645,12 +683,25 @@ func TestPrompt(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			// Create a new prompter
 			p := lpcli.NewPrompter(pn)
-			// Discard the prompt output
-			p.SetOut(io.Discard)
+			// Discard prompt output when testing selection behavior.
+			if err := p.SetOut(io.Discard); err != nil {
+				// Stop if output setup fails.
+				t.Fatal(tserr.NilExpected(&tserr.NilExpectedArgs{Op: "SetOut()", Err: err}))
+			}
 			// Set the input to the test input
-			p.SetIn(tt.input)
-			// Create the options with the shared choices
-			opts := lpcli.SelectOptions{Message: "Continue?", Choices: sharedChoices}
+			if err := p.SetIn(tt.input); err != nil {
+				// Stop if input setup fails.
+				t.Fatal(tserr.NilExpected(&tserr.NilExpectedArgs{Op: "SetIn()", Err: err}))
+			}
+			// Clone the choices so clearing the default does not affect other cases.
+			choices := slices.Clone(sharedChoices)
+			// Clear the default when testing prompts without one.
+			if tt.noDefault {
+				// The first choice is the only default in the shared fixture.
+				choices[0].IsDefault = false
+			}
+			// Create the options for this case.
+			opts := lpcli.SelectOptions{Message: "Continue?", Choices: choices}
 			// Run the prompt
 			got, err := p.Prompt(context.Background(), opts)
 			// Check if an error is expected
@@ -677,6 +728,148 @@ func TestPrompt(t *testing.T) {
 			if got != tt.want {
 				// If the value is not as expected, fail
 				t.Error(tserr.EqualStr(&tserr.EqualStrArgs{Var: "Prompt()", Want: tt.want, Actual: got}))
+			}
+		})
+	}
+}
+
+// promptReaderFunc adapts a test function that supplies prompt input.
+type promptReaderFunc func([]byte) (int, error)
+
+// Read fills dst with input from the underlying test function.
+func (f promptReaderFunc) Read(dst []byte) (int, error) {
+	// Delegate the read to the test function.
+	return f(dst)
+}
+
+// promptWriterFunc adapts a test function that records or rejects prompt output.
+type promptWriterFunc func([]byte) (int, error)
+
+// Write passes src to the underlying test function.
+func (f promptWriterFunc) Write(src []byte) (int, error) {
+	// Delegate the write to the test function.
+	return f(src)
+}
+
+// TestPromptIO verifies output, write failures, and cancellation before and during a read.
+func TestPromptIO(t *testing.T) {
+	// Set up the shared prompt and expected output strings.
+	opts := lpcli.SelectOptions{Message: "Continue?", Choices: []lpcli.Choice{{Value: "yes", Key: "y", Label: "yes", IsDefault: true}, {Value: "no", Key: "n"}}}
+	// Define the expected initial prompt.
+	wantPrompt := "Continue? [Y/n] (Y=yes): "
+	// Define the expected retry hint.
+	wantRetry := "Unknown option \"maybe\". Please choose [Y/n].\n"
+	// Provide a distinct writer failure to check error wrapping.
+	writeErr := errors.New("output failed")
+	// Define the output and cancellation cases.
+	tests := []struct {
+		name         string // The subtest name.
+		input        string // The input sent on the first read.
+		cancelBefore bool   // Whether to cancel before invoking Prompt.
+		cancelOnRead bool   // Whether to cancel while supplying input.
+		failWrite    int    // The one-based write to fail, or zero.
+		wantReads    int    // The expected number of reads.
+		wantOutput   string // The expected output accepted by the writer.
+		wantValue    string // The expected selection.
+		wantErr      error  // The expected prompt error, if any.
+	}{
+		{name: "retry then selection", input: "maybe\nn\n", wantReads: 1, wantOutput: wantPrompt + wantRetry + wantPrompt, wantValue: "no"},
+		{name: "initial write fails before read", input: "y\n", failWrite: 1, wantErr: tserr.Op(&tserr.OpArgs{Op: "write prompt", Fn: "prompter", Err: writeErr})},
+		{name: "retry write fails", input: "maybe\nn\n", failWrite: 2, wantReads: 1, wantOutput: wantPrompt, wantErr: tserr.Op(&tserr.OpArgs{Op: "write retry", Fn: "prompter", Err: writeErr})},
+		{name: "already cancelled", input: "y\n", cancelBefore: true, wantErr: tserr.Aborted("lpcli")},
+		{name: "cancelled during matching input", input: "n\n", cancelOnRead: true, wantReads: 1, wantOutput: wantPrompt, wantErr: tserr.Aborted("lpcli")},
+		{name: "cancelled during default input", input: "\n", cancelOnRead: true, wantReads: 1, wantOutput: wantPrompt, wantErr: tserr.Aborted("lpcli")},
+		{name: "cancelled during unknown input", input: "maybe\n", cancelOnRead: true, wantReads: 1, wantOutput: wantPrompt, wantErr: tserr.Aborted("lpcli")},
+	}
+	// Run each case with independent streams and context.
+	for _, tt := range tests {
+		// Exercise one prompt interaction.
+		t.Run(tt.name, func(t *testing.T) {
+			// Create a context that the test can cancel deterministically.
+			ctx, cancel := context.WithCancel(context.Background())
+			// Release the context when the subtest finishes.
+			defer cancel()
+			// Cancel early when the case should produce no I/O.
+			if tt.cancelBefore {
+				// Mark the context cancelled before calling Prompt.
+				cancel()
+			}
+			// Create a prompter with the expected abort name.
+			p := lpcli.NewPrompter("lpcli")
+			// Track input reads and supply the configured text once.
+			reads := 0
+			// Set up the input stream.
+			if err := p.SetIn(promptReaderFunc(func(dst []byte) (int, error) {
+				// Count how often the underlying reader is called.
+				reads++
+				// Return EOF if the prompt asks for input again.
+				if reads > 1 {
+					// Prevent unexpected retries from running indefinitely.
+					return 0, io.EOF
+				}
+				// Trigger cancellation before returning the line when requested.
+				if tt.cancelOnRead {
+					// Simulate cancellation while Prompt is waiting for input.
+					cancel()
+				}
+				// Supply the short input in a single read.
+				return copy(dst, tt.input), nil
+			})); err != nil {
+				// Stop if input setup fails.
+				t.Fatal(tserr.NilExpected(&tserr.NilExpectedArgs{Op: "SetIn()", Err: err}))
+			}
+			// Capture the accepted output and count write attempts.
+			var out bytes.Buffer
+			// Start with no write attempts.
+			writes := 0
+			// Set up the output stream.
+			if err := p.SetOut(promptWriterFunc(func(src []byte) (int, error) {
+				// Count this write attempt.
+				writes++
+				// Fail only the write selected by the test.
+				if writes == tt.failWrite {
+					// Reject all bytes in the failing write.
+					return 0, writeErr
+				}
+				// Record the text supplied to the writer.
+				return out.Write(src)
+			})); err != nil {
+				// Stop if output setup fails.
+				t.Fatal(tserr.NilExpected(&tserr.NilExpectedArgs{Op: "SetOut()", Err: err}))
+			}
+			// Run the prompt with the configured context and streams.
+			got, err := p.Prompt(ctx, opts)
+			// Compare successful selections and empty results on failure.
+			if got != tt.wantValue {
+				// Report an unexpected value.
+				t.Error(tserr.EqualStr(&tserr.EqualStrArgs{Var: "Prompt() value", Want: tt.wantValue, Actual: got}))
+			}
+			// Check whether the prompt returned the expected error.
+			switch {
+			case tt.wantErr == nil && err != nil:
+				// A successful prompt should return a nil error.
+				t.Error(tserr.NilExpected(&tserr.NilExpectedArgs{Op: "Prompt()", Err: err}))
+			case tt.wantErr != nil && err == nil:
+				// A failed prompt should return a non-nil error.
+				t.Error(tserr.NilFailed("Prompt()"))
+			case tt.wantErr != nil && err.Error() != tt.wantErr.Error():
+				// Report the specific error mismatch.
+				t.Error(tserr.EqualStr(&tserr.EqualStrArgs{Var: "Prompt() error", Want: tt.wantErr.Error(), Actual: err.Error()}))
+			}
+			// Check that writer failures preserve their underlying cause.
+			if tt.failWrite != 0 && !errors.Is(err, writeErr) {
+				// Report an error that dropped the writer failure.
+				t.Errorf("Prompt() error = %v, want it to wrap %v", err, writeErr)
+			}
+			// Compare the complete output, including any retry.
+			if out.String() != tt.wantOutput {
+				// Report an unexpected transcript.
+				t.Error(tserr.EqualStr(&tserr.EqualStrArgs{Var: "prompt output", Want: tt.wantOutput, Actual: out.String()}))
+			}
+			// Check whether Prompt tried to read input as expected.
+			if reads != tt.wantReads {
+				// Report an unexpected reader call count.
+				t.Errorf("input reads = %d, want %d", reads, tt.wantReads)
 			}
 		})
 	}
@@ -713,8 +906,21 @@ func TestPromptValidateErrors(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			// Create a new prompter
 			p := lpcli.NewPrompter(pn)
-			// Set the input; validate fails before it is read
-			p.SetIn(sr("y\n"))
+			// Reject any output so an attempted prompt cannot pass this test.
+			if err := p.SetOut(promptWriterFunc(func([]byte) (int, error) {
+				// Fail if validation did not happen before the write.
+				t.Error("Prompt() wrote output before validating choices")
+				// Return an error to stop the prompt.
+				return 0, io.ErrClosedPipe
+			})); err != nil {
+				// Stop if output setup fails.
+				t.Fatal(tserr.NilExpected(&tserr.NilExpectedArgs{Op: "SetOut()", Err: err}))
+			}
+			// Use synthetic input even if validation unexpectedly proceeds.
+			if err := p.SetIn(sr("y\n")); err != nil {
+				// Stop if input setup fails.
+				t.Fatal(tserr.NilExpected(&tserr.NilExpectedArgs{Op: "SetIn()", Err: err}))
+			}
 			// Run the prompt
 			_, err := p.Prompt(context.Background(), lpcli.SelectOptions{Choices: tt.choices})
 			// Check that the validate error is returned
