@@ -1,6 +1,9 @@
-// Copyright (c) 2026 thorsphere.
-// All Rights Reserved. Use is governed by the Functional Source License v1.1
-// (FSL-1.1-ALv2) that can be found in the LICENSE file.
+// Required Notice: Copyright (c) 2026 thorsphere (https://thorsphere.com)
+//
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Use is governed by the PolyForm Noncommercial License 1.0.0 that can be
+// found in the LICENSE.md file. Any use not permitted by the license requires a separate license.
+
 package lpcli_test
 
 // Import packages for testing.
@@ -335,8 +338,8 @@ func TestGetEditor(t *testing.T) {
 				// Create a fake editor
 				fakeEditor(t, dir, name)
 			}
-			// Restrict PATH to the fake directory
-			t.Setenv("PATH", dir)
+			// Restrict executable lookup to the fake directory.
+			setEditorPath(t, dir)
 			// Set VISUAL; "" means unset
 			t.Setenv("VISUAL", tt.visual)
 			// Set EDITOR; "" means unset
@@ -365,8 +368,8 @@ func TestGetEditor(t *testing.T) {
 			}
 			// Check that the parts are as expected
 			if !slices.Equal(got, tt.want) {
-				// If the parts are not as expected, fail
-				t.Error(tserr.EqualStr(&tserr.EqualStrArgs{Var: "getEditor()", Want: fmt.Sprintf("%v", tt.want), Actual: fmt.Sprintf("%v", got)}))
+				// Report mismatched command parts.
+				t.Errorf("getEditor() = %q, want %q", got, tt.want)
 			}
 		})
 	}
@@ -401,8 +404,8 @@ func TestGetEditorFallbackOrder(t *testing.T) {
 				// Create a fake editor
 				fakeEditor(t, dir, name)
 			}
-			// Restrict PATH to the fake directory
-			t.Setenv("PATH", dir)
+			// Restrict executable lookup to the fake directory.
+			setEditorPath(t, dir)
 			// Unset the environment variables
 			t.Setenv("VISUAL", "")
 			// Unset the editor environment variable
@@ -434,8 +437,8 @@ func TestGetEditorUnquotedPathWithSpaces(t *testing.T) {
 	path := fakeEditor(t, dir, "my editor")
 	// Create a valid EDITOR to prove VISUAL wins
 	fakeEditor(t, dir, "my-editor")
-	// Restrict PATH to the fake directory
-	t.Setenv("PATH", dir)
+	// Restrict executable lookup to the fake directory.
+	setEditorPath(t, dir)
 	// Set VISUAL to the unquoted path with spaces
 	t.Setenv("VISUAL", path)
 	// Set a valid EDITOR
@@ -557,8 +560,8 @@ func TestEditNilPrompter(t *testing.T) {
 // TestEditNoEditor verifies that Edit propagates getEditor's
 // NotFound error when no editor can be resolved.
 func TestEditNoEditor(t *testing.T) {
-	// Restrict PATH to an empty directory
-	t.Setenv("PATH", t.TempDir())
+	// Restrict executable lookup to an empty directory.
+	setEditorPath(t, t.TempDir())
 	// Unset the environment variables
 	t.Setenv("VISUAL", "")
 	// Unset the editor environment variable
@@ -607,41 +610,58 @@ func TestEditEditorExitsNonZero(t *testing.T) {
 	}
 }
 
-// TestEditCancelled verifies that Edit returns promptly with an
-// Aborted error when ctx is cancelled while the editor runs.
+// TestEditCancelled verifies that cancellation before or during editing
+// returns an Aborted error and removes the temporary file.
 func TestEditCancelled(t *testing.T) {
-	// Point VISUAL at the fake editor
-	t.Setenv("VISUAL", helperEditorCmd())
-	// Spawn the helper behavior
-	t.Setenv(helperGate, "1")
-	// Make the helper block
-	t.Setenv(helperMode, "sleep")
-	// Create a prompter
-	p := lpcli.NewPrompter("lpcli")
-	// Create a cancellable context
-	ctx, cancel := context.WithCancel(context.Background())
-	// Ensure the context is cancelled
-	defer cancel()
-	// Cancel the context shortly after Edit starts
-	go func() {
-		// Wait for the editor to start
-		time.Sleep(100 * time.Millisecond)
-		// Cancel the context
-		cancel()
-	}()
-	// Record the start time
-	start := time.Now()
-	// Edit, which must abort
-	_, err := p.Edit(ctx, "text")
-	// Check that the error is an Aborted error
-	if err == nil || err.Error() != tserr.Aborted("lpcli").Error() {
-		// If the error is not an Aborted error, fail
-		t.Fatal(tserr.EqualStr(&tserr.EqualStrArgs{Var: "Edit() error", Want: tserr.Aborted("lpcli").Error(), Actual: fmt.Sprintf("%v", err)}))
+	// Exercise cancellation before startup and after the child signals readiness.
+	tests := []struct {
+		name   string // Describes when the context is cancelled.
+		before bool   // Cancels the context before calling Edit if true.
+	}{
+		{name: "before startup", before: true},
+		{name: "while running"},
 	}
-	// Check that Edit returned promptly
-	if elapsed := time.Since(start); elapsed > 5*time.Second {
-		// If Edit did not return promptly, fail
-		t.Error(tserr.EqualStr(&tserr.EqualStrArgs{Var: "Edit() elapsed", Want: "< 5s", Actual: elapsed.String()}))
+	// Run both cases with isolated temporary files.
+	for _, tt := range tests {
+		// Run the cancellation case.
+		t.Run(tt.name, func(t *testing.T) {
+			// Set up a subprocess that signals readiness before waiting.
+			t.Setenv("VISUAL", helperEditorCmd())
+			// Enable the helper process.
+			t.Setenv(helperGate, "1")
+			// Select the readiness handshake.
+			t.Setenv(helperMode, "wait")
+			// Isolate temporary files for the cleanup check.
+			dir := editTempDir(t)
+			// Bound the test even if the editor never signals readiness.
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			// Release the context's timer.
+			defer cancel()
+			// Create a prompter for this case.
+			p := lpcli.NewPrompter("lpcli")
+			// Cancel before calling Edit when requested.
+			if tt.before {
+				// Prevent the editor from starting.
+				cancel()
+			} else {
+				// Cancel when the editor writes its readiness signal.
+				lpcli.SetEditorStreams(p, nil, cancelOnEditorOutput{cancel: cancel}, nil)
+			}
+			// Run Edit and capture its cancellation error.
+			_, err := p.Edit(ctx, "text")
+			// Reject a deadline caused by a missing readiness signal.
+			if ctx.Err() != context.Canceled {
+				// Report an unexpected context state.
+				t.Errorf("context error = %v, want %v", ctx.Err(), context.Canceled)
+			}
+			// Check that Edit reports an aborted operation.
+			if want := tserr.Aborted("lpcli").Error(); fmt.Sprint(err) != want {
+				// Report a mismatched error.
+				t.Error(tserr.EqualStr(&tserr.EqualStrArgs{Var: "Edit() error", Want: want, Actual: fmt.Sprint(err)}))
+			}
+			// Verify that cancellation did not leave an edit file behind.
+			assertEditTempDirEmpty(t, dir)
+		})
 	}
 }
 
@@ -678,32 +698,58 @@ func TestEditEditorStreams(t *testing.T) {
 	}
 }
 
-// TestEditCleansTempFile verifies that Edit removes its temporary
-// file after the editor exits. The temp directory is redirected to
-// an empty directory (TMPDIR on Unix, TMP on Windows) so the check
-// is deterministic.
+// TestEditCleansTempFile verifies cleanup after success and failure.
 func TestEditCleansTempFile(t *testing.T) {
-	// Create a directory to use as the temp directory
-	dir := t.TempDir()
-	// Redirect the temp directory on Unix
-	t.Setenv("TMPDIR", dir)
-	// Redirect the temp directory on Windows
-	t.Setenv("TMP", dir)
-	// Point VISUAL at the fake editor
-	t.Setenv("VISUAL", helperEditorCmd())
-	// Spawn the helper behavior
-	t.Setenv(helperGate, "1")
-	// Make the helper append to the file
-	t.Setenv(helperMode, "append")
-	// Set the text to append
-	t.Setenv(helperText, "!")
-	// Create a prompter
-	p := lpcli.NewPrompter("lpcli")
-	// Edit the text
-	if _, err := p.Edit(context.Background(), "text"); err != nil {
-		// If the edit is an error, fail
-		t.Fatal(tserr.Op(&tserr.OpArgs{Op: "Edit()", Fn: "prompter", Err: err}))
+	// Exercise successful edits, editor failure, and file or cleanup errors.
+	tests := []struct {
+		mode     string   // Selects the helper subprocess behavior.
+		wantErrs []string // Holds the expected error fragments, if any.
+	}{
+		{mode: "none"},
+		{mode: "fail", wantErrs: []string{"exit status 3"}},
+		{mode: "remove", wantErrs: []string{"read edited file"}},
+		{mode: "block-cleanup", wantErrs: []string{"read edited file", "remove temporary file"}},
 	}
+	// Run each case using fresh editor fixtures.
+	for _, tt := range tests {
+		// Run the cleanup case.
+		t.Run(tt.mode, func(t *testing.T) {
+			// Isolate the edit file from unrelated files.
+			dir := editTempDir(t)
+			// Point VISUAL at the helper subprocess.
+			t.Setenv("VISUAL", helperEditorCmd())
+			// Enable the helper subprocess.
+			t.Setenv(helperGate, "1")
+			// Select the editor behavior for this case.
+			t.Setenv(helperMode, tt.mode)
+			// Run Edit with a fresh prompter.
+			_, err := lpcli.NewPrompter("lpcli").Edit(context.Background(), "text")
+			// Require an error only when the table expects one.
+			if len(tt.wantErrs) == 0 && err != nil {
+				// Report an unexpected error.
+				t.Fatal(tserr.NilExpected(&tserr.NilExpectedArgs{Op: "Edit()", Err: err}))
+			}
+			// Keep both the primary and cleanup errors visible to callers.
+			for _, want := range tt.wantErrs {
+				// Check for each expected error fragment.
+				if err == nil || !strings.Contains(err.Error(), want) {
+					// Report the missing fragment.
+					t.Errorf("Edit() error = %v, want it to contain %q", err, want)
+				}
+			}
+			// Expect an empty directory unless the helper prevented removal.
+			if tt.mode != "block-cleanup" {
+				// Ensure the temporary file is gone.
+				assertEditTempDirEmpty(t, dir)
+			}
+		})
+	}
+}
+
+// assertEditTempDirEmpty reports any entries left in dir after editing.
+func assertEditTempDirEmpty(t *testing.T, dir string) {
+	// Attribute failures to the calling test.
+	t.Helper()
 	// List the temp directory
 	entries, err := os.ReadDir(dir)
 	// Check that listing is an error
