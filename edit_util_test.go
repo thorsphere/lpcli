@@ -1,10 +1,14 @@
-// Copyright (c) 2026 thorsphere.
-// All Rights Reserved. Use is governed by the Functional Source License v1.1
-// (FSL-1.1-ALv2) that can be found in the LICENSE file.
+// Required Notice: Copyright (c) 2026 thorsphere (https://thorsphere.com)
+//
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Use is governed by the PolyForm Noncommercial License 1.0.0 that can be
+// found in the LICENSE.md file. Any use not permitted by the license requires a separate license.
+
 package lpcli_test
 
 // Import packages for testing.
 import (
+	"context"       // Import the context package for cancellation notifications.
 	"fmt"           // fmt
 	"os"            // os
 	"path/filepath" // filepath
@@ -76,6 +80,48 @@ func fakeEditor(t *testing.T, dir, name string) string {
 	return path
 }
 
+// setEditorPath restricts executable lookup to dir for the duration of t.
+func setEditorPath(t *testing.T, dir string) {
+	// Mark lookup setup as a test helper.
+	t.Helper()
+	// Use only the fixture directory for PATH lookups.
+	t.Setenv("PATH", dir)
+	// Override Windows lookup defaults that may vary by machine.
+	if runtime.GOOS == "windows" {
+		// Match the extension used by fakeEditor.
+		t.Setenv("PATHEXT", ".EXE")
+		// Prevent the current directory from supplying an editor.
+		t.Setenv("NoDefaultCurrentDirectoryInExePath", "1")
+	}
+}
+
+// editTempDir returns an isolated directory for Edit's temporary files.
+func editTempDir(t *testing.T) string {
+	// Mark temporary directory setup as a test helper.
+	t.Helper()
+	// Create the directory before changing the environment.
+	dir := t.TempDir()
+	// Use the directory for Unix temporary files.
+	t.Setenv("TMPDIR", dir)
+	// Use the directory for Windows temporary files.
+	t.Setenv("TMP", dir)
+	// Return the directory for cleanup assertions.
+	return dir
+}
+
+// cancelOnEditorOutput cancels a context when the editor signals readiness.
+type cancelOnEditorOutput struct {
+	cancel context.CancelFunc // Cancels the context used to run the editor.
+}
+
+// Write cancels the editor context and accepts all bytes in p.
+func (w cancelOnEditorOutput) Write(p []byte) (int, error) {
+	// The helper writes to stdout only once it has started.
+	w.cancel()
+	// Accept the readiness signal in full.
+	return len(p), nil
+}
+
 // fallbackCandidates returns the OS-specific fallback candidate
 // list getEditor uses, mirroring the selection in edit.go:
 // EditorsWindows on Windows, EditorsUnix elsewhere. Tests derive
@@ -121,37 +167,75 @@ func TestHelperEditor(t *testing.T) {
 		f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
 		// Exit if the file cannot be opened
 		if err != nil {
-			fmt.Fprintln(os.Stderr, tserr.Op(&tserr.OpArgs{Op: "open temp file", Fn: path, Err: err}))
-			os.Exit(2)
+			// Report the file open failure.
+			t.Fatal(tserr.Op(&tserr.OpArgs{Op: "open temp file", Fn: path, Err: err}))
 		}
 		// Append the text
-		if _, err := f.WriteString(os.Getenv(helperText)); err != nil {
-			// Exit if the file cannot be written
-			fmt.Fprintln(os.Stderr, tserr.Op(&tserr.OpArgs{Op: "write temp file", Fn: path, Err: err}))
-			os.Exit(2)
+		_, writeErr := f.WriteString(os.Getenv(helperText))
+		// Close the file even if appending failed.
+		closeErr := f.Close()
+		// Report a write failure without hiding a close failure.
+		if writeErr != nil {
+			// Mark the helper as failed.
+			t.Error(tserr.Op(&tserr.OpArgs{Op: "write temp file", Fn: path, Err: writeErr}))
 		}
-		// Close the file
-		f.Close()
+		// Report a close failure.
+		if closeErr != nil {
+			// Stop the helper with a failure status.
+			t.Fatal(tserr.Op(&tserr.OpArgs{Op: "close temp file", Fn: path, Err: closeErr}))
+		}
+		// Let the test runner report a failed append.
+		if t.Failed() {
+			// Do not reach the successful exit below.
+			return
+		}
 	case "truncate": // empty the file, as a user deleting everything would
 		// Truncate the file to zero length
 		if err := os.Truncate(path, 0); err != nil {
 			// Exit if the file cannot be truncated
-			fmt.Fprintln(os.Stderr, tserr.Op(&tserr.OpArgs{Op: "truncate temp file", Fn: path, Err: err}))
-			os.Exit(2)
+			t.Fatal(tserr.Op(&tserr.OpArgs{Op: "truncate temp file", Fn: path, Err: err}))
 		}
 	case "write": // replace the contents, e.g. with whitespace only
 		// Write the text over the file, truncating it first
 		if err := os.WriteFile(path, []byte(os.Getenv(helperText)), 0o600); err != nil {
 			// Exit if the file cannot be written
-			fmt.Fprintln(os.Stderr, tserr.Op(&tserr.OpArgs{Op: "write temp file", Fn: path, Err: err}))
-			os.Exit(2)
+			t.Fatal(tserr.Op(&tserr.OpArgs{Op: "write temp file", Fn: path, Err: err}))
+		}
+	case "remove", "block-cleanup": // simulate an editor removing or replacing the file
+		// Remove the temporary file.
+		if err := os.Remove(path); err != nil {
+			// Report the removal failure.
+			t.Fatal(tserr.Op(&tserr.OpArgs{Op: "remove temp file", Fn: path, Err: err}))
+		}
+		// Replace the file with a nonempty directory when testing cleanup failure.
+		if os.Getenv(helperMode) == "block-cleanup" {
+			// Create a directory with a child so removing only path fails.
+			if err := os.MkdirAll(filepath.Join(path, "child"), 0o700); err != nil {
+				// Report the fixture creation failure.
+				t.Fatal(tserr.Op(&tserr.OpArgs{Op: "create test directory", Fn: path, Err: err}))
+			}
 		}
 	case "echo": // write to the attached streams
-		fmt.Fprint(os.Stdout, writeStdout)
-		fmt.Fprint(os.Stderr, writeStderr)
-	case "sleep": // block long enough to be cancelled
-		time.Sleep(10 * time.Second)
+		// Write the expected stdout fixture.
+		if _, err := fmt.Fprint(os.Stdout, writeStdout); err != nil {
+			// Report a stdout failure.
+			t.Fatal(tserr.Op(&tserr.OpArgs{Op: "write", Fn: "stdout", Err: err}))
+		}
+		// Write the expected stderr fixture.
+		if _, err := fmt.Fprint(os.Stderr, writeStderr); err != nil {
+			// Report a stderr failure.
+			t.Fatal(tserr.Op(&tserr.OpArgs{Op: "write", Fn: "stderr", Err: err}))
+		}
+	case "wait": // signal readiness and wait for cancellation
+		// Notify the parent after the editor has started.
+		if _, err := fmt.Fprint(os.Stdout, "ready"); err != nil {
+			// Report a readiness write failure.
+			t.Fatal(tserr.Op(&tserr.OpArgs{Op: "write readiness signal", Fn: "stdout", Err: err}))
+		}
+		// Keep the editor alive past the parent context's deadline.
+		time.Sleep(30 * time.Second)
 	case "fail": // exit non-zero by itself
+		// Exit with a status distinct from ordinary test failure.
 		os.Exit(3)
 	}
 	// Exit successfully
