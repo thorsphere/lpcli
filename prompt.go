@@ -1,6 +1,8 @@
-// Copyright (c) 2026 thorsphere.
-// All Rights Reserved. Use is governed by the Functional Source License v1.1
-// (FSL-1.1-ALv2) that can be found in the LICENSE file.
+// Required Notice: Copyright (c) 2026 thorsphere (https://thorsphere.com)
+//
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Use is governed by the PolyForm Noncommercial License 1.0.0 that can be
+// found in the LICENSE.md file. Any use not permitted by the license requires a separate license.
 
 package lpcli
 
@@ -9,6 +11,7 @@ import (
 	"context" // context
 	"fmt"     // fmt
 	"strings" // strings
+	"unicode" // Import the unicode package for simple case folding.
 
 	"github.com/thorsphere/tserr" // tserr
 )
@@ -29,8 +32,7 @@ type Choice struct {
 // SelectOptions configures the prompt. Message is the prompt message
 // shown to the user, e.g. "Continue? [y/N/e] (y=yes, N=no, e=edit):".
 // Choices are the options the user can select, e.g. [{Key: "y", Label: "yes"},
-// {Key: "n", Label: "no"}]. The first choice with IsDefault set to true
-// is the default choice.
+// {Key: "n", Label: "no"}]. At most one choice may set IsDefault.
 type SelectOptions struct {
 	Message string   // Prompt message
 	Choices []Choice // Choices
@@ -68,10 +70,25 @@ func (c Choice) matches(input string) bool {
 	return false
 }
 
-// Validate ensures options are well-formed and returns the default choice if one is configured.
-// It returns an error otherwise. It checks for empty keys, multiple default choices, whether keys
-// have surrounding whitespace, for duplicate keys after normalization, for empty aliases,
-// for aliases with surrounding whitespace, and for duplicate aliases after normalization.
+// foldKey returns the same map key for any two strings that match under strings.EqualFold.
+func foldKey(key string) string {
+	// Canonicalize each rune independently using its simple-fold class.
+	return strings.Map(func(r rune) rune {
+		// Start with the original rune as the smallest candidate.
+		smallest := r
+		// Visit every other rune in the simple-fold cycle.
+		for next := unicode.SimpleFold(r); next != r; next = unicode.SimpleFold(next) {
+			// Keep the smallest rune as the representative of this class.
+			smallest = min(smallest, next)
+		}
+		// Return the representative for this rune.
+		return smallest
+	}, key)
+}
+
+// validate returns the default choice (nil if unset) or an error if options
+// have no choices, invalid or case-insensitively duplicate keys or aliases,
+// or multiple defaults. Aliases that match their own key are allowed.
 func (opts SelectOptions) validate() (*Choice, error) {
 	// Check if there are any choices
 	if len(opts.Choices) == 0 {
@@ -119,8 +136,8 @@ func (opts SelectOptions) validate() (*Choice, error) {
 			defaultChoice = c
 		}
 		// Check for duplicate key
-		// First normalize the key
-		normKey := strings.ToLower(key)
+		// Fold the key using the same equivalence as matches.
+		normKey := foldKey(key)
 		// Check if the normalized key is already seen
 		if existing, exists := seen[normKey]; exists {
 			// If the normalized key is already seen, return an error
@@ -153,8 +170,8 @@ func (opts SelectOptions) validate() (*Choice, error) {
 					Detail: fmt.Sprintf("%q of choice %q has surrounding whitespace", alias, key),
 				})
 			}
-			// Normalize the alias
-			normAlias := strings.ToLower(aliasTrimmed)
+			// Fold the alias using the same equivalence as matches.
+			normAlias := foldKey(aliasTrimmed)
 			// Check if the normalized alias is the same as the normalized key
 			if normAlias == normKey {
 				// An alias identical to its own choice's key is redundant
@@ -177,9 +194,9 @@ func (opts SelectOptions) validate() (*Choice, error) {
 	return defaultChoice, nil
 }
 
-// Prompt prompts the user to select one of the provided choices
-// interactively. Returns the selected choice's Value. Returns an error
-// if ctx is cancelled.
+// Prompt returns the Value of the choice selected interactively. It returns
+// an error for invalid options, a read or write failure, or cancellation of
+// ctx. Cancellation does not interrupt a blocked read.
 func (p *Prompter) Prompt(ctx context.Context, opts SelectOptions) (string, error) {
 	// Check if the prompter is nil
 	if p == nil {
@@ -195,6 +212,8 @@ func (p *Prompter) Prompt(ctx context.Context, opts SelectOptions) (string, erro
 	}
 	// Render the prompt message and get the display keys
 	promptMsg, keyParts := opts.promptParts()
+	// Reuse the same displayed keys on every retry.
+	retryKeys := strings.Join(keyParts, "/")
 	// Retry until the user provides a valid answer
 	for {
 		// Check if context was cancelled
@@ -202,10 +221,18 @@ func (p *Prompter) Prompt(ctx context.Context, opts SelectOptions) (string, erro
 			// Prompt was cancelled by context, return an error
 			return "", tserr.Aborted(p.Name)
 		}
-		// Print the prompt message
-		fmt.Fprint(p.Out(), promptMsg)
+		// Write the prompt before consuming any input.
+		if _, err := fmt.Fprint(p.Out(), promptMsg); err != nil {
+			// Return the write failure instead of waiting for unseen input.
+			return "", tserr.Op(&tserr.OpArgs{Op: "write prompt", Fn: "prompter", Err: err})
+		}
 		// Read the user input
 		trimmed, err := p.readLine()
+		// Check for cancellation while the read was in progress.
+		if ctx.Err() != nil {
+			// Do not accept input or print a retry after cancellation.
+			return "", tserr.Aborted(p.Name)
+		}
 		// Check if reading the user input failed
 		if err != nil {
 			// If reading the user input failed, return the error
@@ -225,8 +252,11 @@ func (p *Prompter) Prompt(ctx context.Context, opts SelectOptions) (string, erro
 				return c.Value, nil
 			}
 		}
-		// Print the retry message
-		fmt.Fprintf(p.Out(), "Unknown option %q. Please choose [%s].\n", trimmed, strings.Join(keyParts, "/"))
+		// Write the retry message before prompting again.
+		if _, err := fmt.Fprintf(p.Out(), "Unknown option %q. Please choose [%s].\n", trimmed, retryKeys); err != nil {
+			// Return the write failure instead of retrying without feedback.
+			return "", tserr.Op(&tserr.OpArgs{Op: "write retry", Fn: "prompter", Err: err})
+		}
 	}
 }
 
@@ -235,7 +265,8 @@ func (p *Prompter) Prompt(ctx context.Context, opts SelectOptions) (string, erro
 //	Continue? [y/N/e] (y=yes, N=no, e=edit):
 //
 // The default choice's key is uppercased in full (so "abort" renders
-// as "ABORT"); all other keys are lowercased. The legend reuses the
+// as "ABORT"); all other keys are lowercased. A key retains its original
+// spelling if the case change would prevent matching. The legend reuses the
 // same display keys as the bracket list, so the default appears
 // uppercased in both. Choices with a Label appear in the parenthesized
 // legend; choices without one are omitted from it. Keys are trimmed
@@ -266,6 +297,8 @@ func (opts SelectOptions) promptParts() (msg string, keys []string) {
 			// safe when called standalone.
 			continue
 		}
+		// Keep the original key in case display casing would change its meaning.
+		originalKey := key
 		// Check if the choice is the default
 		if c.IsDefault {
 			// Uppercase the whole key to signal that pressing
@@ -274,6 +307,11 @@ func (opts SelectOptions) promptParts() (msg string, keys []string) {
 		} else {
 			// Lowercase all other keys
 			key = strings.ToLower(key)
+		}
+		// Some Unicode case conversions (such as İ to i) are not simple folds.
+		if !strings.EqualFold(key, originalKey) {
+			// Show a key the user can actually type to select this choice.
+			key = originalKey
 		}
 		// Append the display key to the key parts
 		keyParts = append(keyParts, key)
