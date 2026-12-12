@@ -1,6 +1,9 @@
-// Copyright (c) 2026 thorsphere.
-// All Rights Reserved. Use is governed by the Functional Source License v1.1
-// (FSL-1.1-ALv2) that can be found in the LICENSE file.
+// Required Notice: Copyright (c) 2026 thorsphere (https://thorsphere.com)
+//
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Use is governed by the PolyForm Noncommercial License 1.0.0 that can be
+// found in the LICENSE.md file. Any use not permitted by the license requires a separate license.
+
 package lpcli_test
 
 // Import packages for testing.
@@ -22,11 +25,39 @@ import (
 // non-EOF error path of readLine.
 type errorReader struct{ err error }
 
-// Read always fails with the error.
-func (r errorReader) Read([]byte) (int, error) { return 0, r.err }
+// Read returns no bytes and the configured error.
+func (r errorReader) Read([]byte) (int, error) {
+	// Fail without supplying any input.
+	return 0, r.err
+}
 
 // sr returns a reader over s, for use in test tables.
-func sr(s string) io.Reader { return strings.NewReader(s) }
+func sr(s string) io.Reader {
+	// Read the supplied string without accessing process stdin.
+	return strings.NewReader(s)
+}
+
+// setTestIn sets p's input or fails the test if setup fails.
+func setTestIn(t *testing.T, p *lpcli.Prompter, in io.Reader) {
+	// Report setup failures at the call site.
+	t.Helper()
+	// Install the test input.
+	if err := p.SetIn(in); err != nil {
+		// Stop if the input was not configured.
+		t.Fatal(tserr.NilExpected(&tserr.NilExpectedArgs{Op: "SetIn()", Err: err}))
+	}
+}
+
+// setTestOut sets p's output or fails the test if setup fails.
+func setTestOut(t *testing.T, p *lpcli.Prompter, out io.Writer) {
+	// Report setup failures at the call site.
+	t.Helper()
+	// Install the test output.
+	if err := p.SetOut(out); err != nil {
+		// Stop if the output was not configured.
+		t.Fatal(tserr.NilExpected(&tserr.NilExpectedArgs{Op: "SetOut()", Err: err}))
+	}
+}
 
 // TestReadLine verifies readLine's handling of terminated lines,
 // unterminated EOF input, empty input, and propagated read errors.
@@ -88,7 +119,7 @@ func TestReadLine(t *testing.T) {
 			// Create a new prompter
 			p := lpcli.NewPrompter(pn)
 			// Set the input to the test input
-			p.SetIn(tt.input)
+			setTestIn(t, p, tt.input)
 			// Read a line from the input
 			got, err := p.ReadLine()
 			// Check if an error is expected
@@ -122,7 +153,6 @@ func TestReadLine(t *testing.T) {
 
 // TestReadLineSequential verifies that consecutive calls consume one line
 // each from a single buffered reader, including an unterminated final line.
-// The test also verifies that the reader is reset after each call.
 func TestReadLineSequential(t *testing.T) {
 	// Create the tests
 	tests := []struct {
@@ -153,7 +183,7 @@ func TestReadLineSequential(t *testing.T) {
 			// Create a new prompter
 			p := lpcli.NewPrompter("lpcli")
 			// Set the input to the test input
-			p.SetIn(strings.NewReader(tt.input))
+			setTestIn(t, p, sr(tt.input))
 			// Read lines from the input
 			for i, want := range tt.want {
 				// Read a line from the input
@@ -179,7 +209,7 @@ func TestReadLineSetInResetsReader(t *testing.T) {
 	// Create a new prompter
 	p := lpcli.NewPrompter("lpcli")
 	// Set the input to an original source
-	p.SetIn(strings.NewReader("from-first\nsecond-from-first\n"))
+	setTestIn(t, p, sr("from-first\nsecond-from-first\n"))
 	// Read a line from the original source
 	first, err := p.ReadLine()
 	// Check that the first read is an error
@@ -193,7 +223,7 @@ func TestReadLineSetInResetsReader(t *testing.T) {
 		t.Fatal(tserr.EqualStr(&tserr.EqualStrArgs{Var: "readLine()", Want: "from-first", Actual: first}))
 	}
 	// Set the input to a new source
-	p.SetIn(strings.NewReader("from-second\n"))
+	setTestIn(t, p, sr("from-second\n"))
 	// Read a line from the new source
 	got, err := p.ReadLine()
 	// Check that the second read is an error
@@ -281,7 +311,9 @@ func TestConfirm(t *testing.T) {
 			// Create a new prompter
 			p := lpcli.NewPrompter(pn)
 			// Set the input to the test input
-			p.SetIn(tt.input)
+			setTestIn(t, p, tt.input)
+			// Discard output when testing only the answer and error.
+			setTestOut(t, p, io.Discard)
 			// Confirm the prompt
 			err := p.Confirm(context.Background(), "Continue? [y/n] ")
 			// Check if an error is expected
@@ -308,36 +340,6 @@ func TestConfirm(t *testing.T) {
 	}
 }
 
-// TestConfirmCancelledContext verifies that Confirm aborts when the
-// context is cancelled before the prompt is shown.
-func TestConfirmCancelledContext(t *testing.T) {
-	// Create a prompt name
-	pn := "lpcli"
-	// Create a cancelled context
-	ctx, cancel := context.WithCancel(context.Background())
-	// Cancel the context
-	cancel()
-	// Create a new prompter
-	p := lpcli.NewPrompter(pn)
-	// Set the input to a reader that would block, proving the
-	// context is checked before reading
-	p.SetIn(strings.NewReader("y\n"))
-	// Confirm the prompt
-	err := p.Confirm(ctx, "Continue? [y/n] ")
-	// Check that the confirm is an error
-	if err == nil {
-		// If the confirm is not an error, fail
-		t.Fatal(tserr.NilFailed("Confirm()"))
-	}
-	// Check that the error is as expected
-	want := tserr.Aborted(pn).Error()
-	// Compare the error messages
-	if err.Error() != want {
-		// If the error is not as expected, fail
-		t.Error(tserr.EqualStr(&tserr.EqualStrArgs{Var: "Confirm() error", Want: want, Actual: err.Error()}))
-	}
-}
-
 // TestConfirmNilPrompter verifies that Confirm on a nil prompter
 // returns an error instead of panicking.
 func TestConfirmNilPrompter(t *testing.T) {
@@ -357,50 +359,112 @@ func TestConfirmNilPrompter(t *testing.T) {
 	}
 }
 
-// TestConfirmWritesPrompt verifies that Confirm writes the prompt
-// message and the retry hint for unknown options to its output.
-func TestConfirmWritesPrompt(t *testing.T) {
-	// Create the tests
+// TestConfirmIO verifies Confirm's transcript, write failures, and cancellation
+// before and during a read.
+func TestConfirmIO(t *testing.T) {
+	// Use the same message for the first attempt and any retry.
+	message := "Continue? [y/n] "
+	// Define the expected hint for an unknown answer.
+	retry := "Unknown option \"maybe\". Please choose [y/n].\n"
+	// Define a distinctive write failure to check that it is preserved.
+	writeErr := errors.New("output failed")
+	// Use the same abort error for every cancellation case.
+	aborted := tserr.Aborted("lpcli")
+	// Define the expected interaction for each case.
 	tests := []struct {
-		name    string
-		message string
-		input   string
-		want    string
+		name         string // The subtest name.
+		input        string // The input available to the reader.
+		cancelBefore bool   // Whether to cancel before calling Confirm.
+		cancelOnRead bool   // Whether to cancel before the reader returns.
+		failWrite    int    // The one-based write to fail, or zero.
+		wantReads    int    // The expected number of underlying reads.
+		wantWrites   int    // The expected number of attempted writes.
+		wantOutput   string // The expected output accepted by the writer.
+		wantErr      error  // The expected confirmation error, if any.
 	}{
-		{ // prompt message is written
-			name:    "prompt message is written",
-			message: "Continue? [y/n] ",
-			input:   "y\n",
-			want:    "Continue? [y/n] ",
-		},
-		{ // retry hint is written for unknown option
-			name:    "retry hint is written for unknown option",
-			message: "Continue? [y/n] ",
-			input:   "maybe\ny\n",
-			want:    "Continue? [y/n] Unknown option \"maybe\". Please choose [y/n].\nContinue? [y/n] ",
-		},
+		{name: "prompt message is written", input: "y\n", wantReads: 1, wantWrites: 1, wantOutput: message},
+		{name: "retry hint is written", input: "maybe\ny\n", wantReads: 1, wantWrites: 3, wantOutput: message + retry + message},
+		{name: "initial write fails before read", input: "y\n", failWrite: 1, wantWrites: 1, wantErr: tserr.Op(&tserr.OpArgs{Op: "write prompt", Fn: "prompter", Err: writeErr})},
+		{name: "retry hint write fails", input: "maybe\ny\n", failWrite: 2, wantReads: 1, wantWrites: 2, wantOutput: message, wantErr: tserr.Op(&tserr.OpArgs{Op: "write retry", Fn: "prompter", Err: writeErr})},
+		{name: "already cancelled", input: "y\n", cancelBefore: true, wantErr: aborted},
+		{name: "cancelled during explicit yes", input: "y\n", cancelOnRead: true, wantReads: 1, wantWrites: 1, wantOutput: message, wantErr: aborted},
+		{name: "cancelled during default yes", input: "\n", cancelOnRead: true, wantReads: 1, wantWrites: 1, wantOutput: message, wantErr: aborted},
+		{name: "cancelled during unknown answer", input: "maybe\n", cancelOnRead: true, wantReads: 1, wantWrites: 1, wantOutput: message, wantErr: aborted},
+		{name: "cancellation takes precedence over EOF", cancelOnRead: true, wantReads: 1, wantWrites: 1, wantOutput: message, wantErr: aborted},
 	}
-	// Iterate over the tests
+	// Run each case independently.
 	for _, tt := range tests {
-		// Run the test
+		// Exercise one confirmation interaction.
 		t.Run(tt.name, func(t *testing.T) {
-			// Create a new prompter
-			p := lpcli.NewPrompter("lpcli")
-			// Set the input to the test input
-			p.SetIn(strings.NewReader(tt.input))
-			// Create a buffer for the output
-			var out strings.Builder
-			// Set the output to the buffer
-			p.SetOut(&out)
-			// Confirm the prompt
-			if err := p.Confirm(context.Background(), tt.message); err != nil {
-				// If the confirm is an error, fail
-				t.Fatal(tserr.Op(&tserr.OpArgs{Op: "Confirm()", Fn: "prompter", Err: err}))
+			// Create a context the test can cancel at a known point.
+			ctx, cancel := context.WithCancel(context.Background())
+			// Release the context when the subtest ends.
+			defer cancel()
+			// Cancel before invoking Confirm when requested.
+			if tt.cancelBefore {
+				// Prevent the first write and read.
+				cancel()
 			}
-			// Check that the output is as expected
-			if out.String() != tt.want {
-				// If the output is not as expected, fail
-				t.Error(tserr.EqualStr(&tserr.EqualStrArgs{Var: "Confirm() output", Want: tt.want, Actual: out.String()}))
+			// Create a prompter without using its default streams.
+			p := lpcli.NewPrompter("lpcli")
+			// Create a finite input source.
+			in := strings.NewReader(tt.input)
+			// Track underlying read and write attempts.
+			reads, writes := 0, 0
+			// Install a reader that can cancel while Confirm is reading.
+			setTestIn(t, p, promptReaderFunc(func(dst []byte) (int, error) {
+				// Count the read attempt.
+				reads++
+				// Simulate cancellation during the read when requested.
+				if tt.cancelOnRead {
+					// Cancel before returning the input or EOF.
+					cancel()
+				}
+				// Read the available input.
+				return in.Read(dst)
+			}))
+			// Capture only the writes accepted by the test writer.
+			var out strings.Builder
+			// Install a writer that can fail on a specific write.
+			setTestOut(t, p, promptWriterFunc(func(src []byte) (int, error) {
+				// Count the write attempt.
+				writes++
+				// Fail only the selected write.
+				if writes == tt.failWrite {
+					// Reject the write without recording it.
+					return 0, writeErr
+				}
+				// Record the accepted output.
+				return out.Write(src)
+			}))
+			// Run the confirmation with the configured streams.
+			err := p.Confirm(ctx, message)
+			// Compare the returned error against the expected result.
+			switch {
+			case tt.wantErr == nil && err != nil:
+				// A successful confirmation should return no error.
+				t.Error(tserr.NilExpected(&tserr.NilExpectedArgs{Op: "Confirm()", Err: err}))
+			case tt.wantErr != nil && err == nil:
+				// A failed confirmation should return an error.
+				t.Error(tserr.NilFailed("Confirm()"))
+			case tt.wantErr != nil && err.Error() != tt.wantErr.Error():
+				// Report a different error than expected.
+				t.Error(tserr.EqualStr(&tserr.EqualStrArgs{Var: "Confirm() error", Want: tt.wantErr.Error(), Actual: err.Error()}))
+			}
+			// Check that the error wraps the original writer failure.
+			if tt.failWrite != 0 && !errors.Is(err, writeErr) {
+				// Report a missing underlying cause.
+				t.Errorf("Confirm() error = %v, want it to wrap %v", err, writeErr)
+			}
+			// Compare the full transcript, including any retry.
+			if out.String() != tt.wantOutput {
+				// Report unexpected prompt output.
+				t.Error(tserr.EqualStr(&tserr.EqualStrArgs{Var: "Confirm() output", Want: tt.wantOutput, Actual: out.String()}))
+			}
+			// Verify that no unexpected reads or writes were attempted.
+			if reads != tt.wantReads || writes != tt.wantWrites {
+				// Report both I/O counts.
+				t.Errorf("Confirm() attempted %d reads and %d writes, want %d reads and %d writes", reads, writes, tt.wantReads, tt.wantWrites)
 			}
 		})
 	}
@@ -424,7 +488,14 @@ func TestGetReaderNilIn(t *testing.T) {
 		},
 		{ // SetIn with nil restores os.Stdin
 			name: "SetIn nil",
-			p:    func() *lpcli.Prompter { p := lpcli.NewPrompter(pn); p.SetIn(nil); return p }(),
+			p: func() *lpcli.Prompter {
+				// Create a prompter with default streams.
+				p := lpcli.NewPrompter(pn)
+				// Clear the configured input so reads use the fallback.
+				setTestIn(t, p, nil)
+				// Return the configured prompter.
+				return p
+			}(),
 		},
 	}
 	// Iterate over the tests
@@ -474,7 +545,7 @@ func TestIn(t *testing.T) {
 				// Create a new prompter
 				p := lpcli.NewPrompter(pn)
 				// Set the input to a string reader
-				p.SetIn(in)
+				setTestIn(t, p, in)
 				// Return the prompter
 				return p
 			}(),
@@ -486,7 +557,7 @@ func TestIn(t *testing.T) {
 				// Create a new prompter
 				p := lpcli.NewPrompter(pn)
 				// Set the input to nil
-				p.SetIn(nil)
+				setTestIn(t, p, nil)
 				// Return the prompter
 				return p
 			}(),
@@ -539,7 +610,7 @@ func TestOut(t *testing.T) {
 				// Create a new prompter
 				p := lpcli.NewPrompter(pn)
 				// Set the output to the shared builder
-				p.SetOut(out)
+				setTestOut(t, p, out)
 				// Return the prompter
 				return p
 			}(),
@@ -551,7 +622,7 @@ func TestOut(t *testing.T) {
 				// Create a new prompter
 				p := lpcli.NewPrompter(pn)
 				// Set the output to nil
-				p.SetOut(nil)
+				setTestOut(t, p, nil)
 				// Return the prompter
 				return p
 			}(),
