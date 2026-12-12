@@ -1,6 +1,8 @@
-// Copyright (c) 2026 thorsphere.
-// All Rights Reserved. Use is governed by the Functional Source License v1.1
-// (FSL-1.1-ALv2) that can be found in the LICENSE file.
+// Required Notice: Copyright (c) 2026 thorsphere (https://thorsphere.com)
+//
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Use is governed by the PolyForm Noncommercial License 1.0.0 that can be
+// found in the LICENSE.md file. Any use not permitted by the license requires a separate license.
 
 // Package lpcli provides lightweight building blocks for interactive
 // command-line tools: yes/no confirmations, single-choice selection, and
@@ -22,7 +24,7 @@
 // tserr.Aborted when the user answers "no" or when ctx is cancelled:
 //
 //	if err := p.Confirm(ctx, "Stage the changes? [Y/n]: "); err != nil {
-//	    // user said no, or ctx was cancelled
+//	    // user said no, ctx was cancelled, or prompt I/O failed
 //	}
 //
 // Because Enter confirms, callers guarding destructive actions should use
@@ -79,10 +81,10 @@
 //
 // # Cancellation
 //
-// Every prompt takes a context.Context and returns tserr.Aborted once it is
-// cancelled. Confirm and Prompt check the context before each read, so a
-// cancellation is observed when the next line of input arrives; Edit kills
-// the editor subprocess immediately.
+// Every prompt takes a context.Context. Confirm and Prompt check it at the
+// start of each attempt and after a read, discarding the result if cancelled.
+// They cannot interrupt a blocked read. Edit kills the editor subprocess
+// immediately on cancellation.
 //
 // Windows is supported on a best-effort basis: the package is
 // compile-checked but not regularly tested there.
@@ -101,26 +103,25 @@ import (
 	"github.com/thorsphere/tserr" // tserr
 )
 
-// Temporary file pattern
-const (
-	tmpFilePattern = "lpcli-edit-*.txt"
-)
+// tmpFilePattern is the name pattern for temporary files created by Edit.
+const tmpFilePattern = "lpcli-edit-*.txt"
 
-// Prompter is a prompter for the lpcli package. It provides a
-// convenient way to prompt the user for input, and to confirm actions.
+// Prompter provides interactive confirmations, choices, and editing for a
+// command. Its zero value uses the process's default streams and an empty
+// name. A Prompter is not safe for concurrent use.
 type Prompter struct {
-	Name   string // Name of the cli tool
-	in     io.Reader
-	out    io.Writer // usually os.Stderr for interactive prompts
-	reader *bufio.Reader
+	Name   string        // The command name used in abort errors.
+	in     io.Reader     // The configured prompt input, or nil to use os.Stdin.
+	out    io.Writer     // The configured prompt output, or nil to use os.Stderr.
+	reader *bufio.Reader // The cached reader that preserves unread prompt input.
 
 	// Streams attached to the editor subprocess spawned by Edit.
 	// Editors need a real TTY, so these default to the process's
 	// standard streams rather than p.in/p.out. They are unexported
 	// hooks: tests may substitute them via setEditorStreams.
-	editorStdin  io.Reader
-	editorStdout io.Writer
-	editorStderr io.Writer
+	editorStdin  io.Reader // The editor input override, or nil to use os.Stdin.
+	editorStdout io.Writer // The editor output override, or nil to use os.Stdout.
+	editorStderr io.Writer // The editor error output override, or nil to use os.Stderr.
 }
 
 // NewPrompter creates a new prompter. Its input and output are set
@@ -134,25 +135,27 @@ func NewPrompter(name string) *Prompter {
 	}
 }
 
-// getReader returns the cached reader, or creates a new one if
-// necessary. The reader is cached to avoid creating a new one for
-// every call to readLine.
+// getReader returns the non-nil buffered reader for the configured input,
+// preserving unread buffered data between calls.
 func (p *Prompter) getReader() *bufio.Reader {
-	// Get the input
-	in := p.in
-	// If the input is not set, use os.Stdin
-	if in == nil {
-		in = os.Stdin
-	}
-	// If the reader is not set, create a new one
+	// Resolve the input only when a new reader is needed.
 	if p.reader == nil {
+		// Get the configured input source.
+		in := p.in
+		// Fall back to process stdin if no source is configured.
+		if in == nil {
+			// Use the current process stdin.
+			in = os.Stdin
+		}
+		// Cache the reader so buffered input survives subsequent calls.
 		p.reader = bufio.NewReader(in)
 	}
 	// Return the reader
 	return p.reader
 }
 
-// In returns the input source.
+// In returns the configured prompt input, or nil if p is nil or no source
+// is configured. Reads fall back to os.Stdin when the source is unset.
 func (p *Prompter) In() io.Reader {
 	// Check if the prompter is nil
 	if p == nil {
@@ -215,10 +218,10 @@ func (p *Prompter) SetOut(w io.Writer) error {
 }
 
 // Confirm prompts the user for a yes/no confirmation. Pressing Enter
-// (empty input) is treated as "yes", matching the low-stakes nature of
-// the operations this package is designed for; callers guarding
-// destructive actions should require an explicit "y". Returns
-// tserr.Aborted on "n"/"no" or when ctx is cancelled.
+// (empty input) is treated as "yes"; callers guarding destructive actions
+// should use Prompt without a default choice to require an explicit answer.
+// Confirm returns tserr.Aborted on "n"/"no" or when ctx is cancelled, and
+// wraps read and write failures. Cancellation does not interrupt a blocked read.
 func (p *Prompter) Confirm(ctx context.Context, message string) error {
 	// If the prompter is nil, return an error
 	if p == nil {
@@ -231,10 +234,18 @@ func (p *Prompter) Confirm(ctx context.Context, message string) error {
 			// Prompt was cancelled by context, return an error
 			return tserr.Aborted(p.Name)
 		}
-		// Print the message
-		fmt.Fprint(p.Out(), message)
+		// Write the prompt before consuming input.
+		if _, err := fmt.Fprint(p.Out(), message); err != nil {
+			// Return the write failure instead of waiting for unseen input.
+			return tserr.Op(&tserr.OpArgs{Op: "write prompt", Fn: "prompter", Err: err})
+		}
 		// Read a line of input
 		choice, err := p.readLine()
+		// Check for cancellation while the read was in progress.
+		if ctx.Err() != nil {
+			// Do not accept the answer or retry after cancellation.
+			return tserr.Aborted(p.Name)
+		}
 		// Check if an error occurred
 		if err != nil {
 			// If an error occurred, return it
@@ -243,53 +254,52 @@ func (p *Prompter) Confirm(ctx context.Context, message string) error {
 		// Handle the choice
 		switch strings.ToLower(choice) {
 		case "y", "yes", "": // Yes, or empty input (default)
+			// Accept the confirmation.
 			return nil
 		case "n", "no": // No
+			// Abort on an explicit decline.
 			return tserr.Aborted(p.Name)
 		default: // Unknown option
-			fmt.Fprintf(p.Out(), "Unknown option %q. Please choose [y/n].\n", choice)
+			// Explain the valid answers before asking again.
+			if _, err := fmt.Fprintf(p.Out(), "Unknown option %q. Please choose [y/n].\n", choice); err != nil {
+				// Return the write failure instead of retrying without feedback.
+				return tserr.Op(&tserr.OpArgs{Op: "write retry", Fn: "prompter", Err: err})
+			}
 		}
 	}
 }
 
-// readLine reads a line of input, handling non-newline-terminated EOF cleanly.
-// Returns the trimmed input, or an error if the reader is nil or an
-// error occurred.
+// readLine returns one trimmed input line, accepting nonblank input at EOF.
+// It returns an abort error at EOF without nonblank input and propagates
+// other read errors.
 func (p *Prompter) readLine() (string, error) {
-	// Get the cached reader
-	reader := p.getReader()
-	// If the reader is nil, return an error
-	if reader == nil {
-		return "", tserr.NilParam("reader")
-	}
-	// Read a line of input
-	input, err := reader.ReadString('\n')
-	// If an error occurred, handle it
-	if err != nil {
-		// If the error is EOF, check if the input was terminated
-		if errors.Is(err, io.EOF) {
-			// Trim whitespace from the input
-			trimmed := strings.TrimSpace(input)
-			// If user provided input before EOF, process it
-			if trimmed != "" {
-				return trimmed, nil
-			}
-			// If EOF was reached without input, abort cleanly
-			return "", tserr.Aborted(p.Name)
-		}
-		// Propagate the error
+	// Read one line without losing any input buffered for later calls.
+	input, err := p.getReader().ReadString('\n')
+	// Reject partial input on read errors other than EOF.
+	if err != nil && !errors.Is(err, io.EOF) {
+		// Propagate the read failure unchanged.
 		return "", err
 	}
-	// Trim whitespace from the input and return nil, to indicate success
-	return strings.TrimSpace(input), nil
+	// Trim whitespace before deciding whether EOF ended a usable line.
+	input = strings.TrimSpace(input)
+	// Unlike a blank line terminated by Enter, blank input at EOF aborts.
+	if err != nil && input == "" {
+		// Report an empty EOF as an abort.
+		return "", tserr.Aborted(p.Name)
+	}
+	// Return the complete line or nonblank final input at EOF.
+	return input, nil
 }
 
 // setEditorStreams overrides the streams attached to the editor
 // subprocess spawned by Edit. Intended for tests; passing nil for
 // any argument restores the corresponding os.Std* stream.
 func (p *Prompter) setEditorStreams(stdin io.Reader, stdout, stderr io.Writer) {
+	// Store the editor input override.
 	p.editorStdin = stdin
+	// Store the editor output override.
 	p.editorStdout = stdout
+	// Store the editor error output override.
 	p.editorStderr = stderr
 }
 
