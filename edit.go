@@ -1,6 +1,8 @@
-// Copyright (c) 2026 thorsphere.
-// All Rights Reserved. Use is governed by the Functional Source License v1.1
-// (FSL-1.1-ALv2) that can be found in the LICENSE file.
+// Required Notice: Copyright (c) 2026 thorsphere (https://thorsphere.com)
+//
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Use is governed by the PolyForm Noncommercial License 1.0.0 that can be
+// found in the LICENSE.md file. Any use not permitted by the license requires a separate license.
 
 package lpcli
 
@@ -26,8 +28,9 @@ var (
 )
 
 // Edit opens the initial text in the user's default editor and
-// returns the result. It returns promptly if ctx is cancelled,
-// cleaning up the temporary file.
+// returns the result. If ctx prevents the editor from starting or
+// terminates it, Edit returns an Aborted error. Edit removes the
+// temporary file before returning and reports any cleanup failure.
 // The editor subprocess is attached to the process's standard
 // streams (os.Stdin/Stdout/Stderr), not the prompter's In/Out,
 // because editors require a real terminal to render their UI.
@@ -35,7 +38,7 @@ var (
 // everything, Edit returns an empty string and a nil error. Callers
 // that require content must check for it themselves, typically with
 // strings.TrimSpace, since editors usually leave a trailing newline.
-func (p *Prompter) Edit(ctx context.Context, initialText string) (string, error) {
+func (p *Prompter) Edit(ctx context.Context, initialText string) (result string, err error) {
 	// If the prompter is nil, return an error
 	if p == nil {
 		return "", tserr.NilPtr()
@@ -56,19 +59,34 @@ func (p *Prompter) Edit(ctx context.Context, initialText string) (string, error)
 	}
 	// Get the path of the temporary file
 	tmpPath := tmpFile.Name()
-	// Defer the removal of the temporary file
-	defer os.Remove(tmpPath)
-	// Write the initial text to the temporary file
-	if _, err := tmpFile.WriteString(initialText); err != nil {
-		// Close the temporary file
-		tmpFile.Close()
-		// Return the error
-		return "", tserr.Op(&tserr.OpArgs{Op: "write to temporary file", Fn: tmpPath, Err: err})
+	// Remove the temporary file even when editing fails.
+	defer func() {
+		// A file already removed by the editor needs no cleanup.
+		if removeErr := os.Remove(tmpPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+			// Preserve any primary error alongside the cleanup failure.
+			err = errors.Join(err, tserr.Op(&tserr.OpArgs{Op: "remove temporary file", Fn: tmpPath, Err: removeErr}))
+			// Do not return edited text when cleanup fails.
+			result = ""
+		}
+	}()
+	// Write the initial text and close the file before starting the editor.
+	_, writeErr := tmpFile.WriteString(initialText)
+	// Close the file even if writing failed.
+	closeErr := tmpFile.Close()
+	// Wrap a write failure with the operation and path.
+	if writeErr != nil {
+		// Record the error without losing a possible close failure.
+		err = tserr.Op(&tserr.OpArgs{Op: "write to temporary file", Fn: tmpPath, Err: writeErr})
 	}
-	// Close the temporary file
-	if err := tmpFile.Close(); err != nil {
-		// Return the error, if any
-		return "", tserr.Op(&tserr.OpArgs{Op: "close temporary file", Fn: tmpPath, Err: err})
+	// Wrap a close failure with the operation and path.
+	if closeErr != nil {
+		// Keep both errors if both operations failed.
+		err = errors.Join(err, tserr.Op(&tserr.OpArgs{Op: "close temporary file", Fn: tmpPath, Err: closeErr}))
+	}
+	// Do not start the editor with a file that could not be prepared.
+	if err != nil {
+		// Return the file preparation error.
+		return "", err
 	}
 	// Prepare the editor command
 	// Create the list of arguments
@@ -77,37 +95,33 @@ func (p *Prompter) Edit(ctx context.Context, initialText string) (string, error)
 	args = append(args, editorParts[1:]...)
 	// Append the path of the temporary file
 	args = append(args, tmpPath)
-	// Create a context with a cancel function
-	ctx, cancel := context.WithCancel(ctx)
-	// Defer the cancellation
-	defer cancel()
 	// Create the editor command
 	cmd := exec.CommandContext(ctx, editorParts[0], args...)
+	// Track cancellation independently of the exit code: Windows reports
+	// a positive exit code for a process terminated by Process.Kill.
+	terminated := false
+	// Wrap the default cancellation hook to record a successful kill.
+	cmd.Cancel = func() error {
+		// Kill the editor when the context is done.
+		killErr := cmd.Process.Kill()
+		// Record the outcome; Run waits for this hook before returning.
+		terminated = killErr == nil
+		// Let os/exec handle any kill error normally.
+		return killErr
+	}
 	// Bind TTY. Editors need the process's real standard streams
 	// (not p.in/p.out) so they can render their UI; the streams are
 	// resolved through editorStreams so tests can substitute them.
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = p.editorStreams()
 	// Execute the editor command and wait for it to finish
 	if err := cmd.Run(); err != nil {
-		// Create a variable to hold the ExitError
-		var exitErr *exec.ExitError
-		// Check if the error is an ExitError
-		switch {
-		case errors.As(err, &exitErr) && exitErr.ExitCode() >= 0:
-			// The editor ran and exited by itself with a non-zero
-			// status (e.g. vim's :cq). Report the real error even if
-			// ctx is done — the exit is the cause, not cancellation.
-			return "", tserr.Op(&tserr.OpArgs{Op: "run editor", Fn: editorParts[0], Err: err})
-		case ctx.Err() != nil:
-			// The editor was killed by context cancellation (SIGKILL
-			// from exec.CommandContext surfaces as a signal death,
-			// i.e. ExitCode() == -1, or as a non-ExitError).
+		// Distinguish cancellation from an editor that exited on its own.
+		if ctxErr := ctx.Err(); terminated || (ctxErr != nil && errors.Is(err, ctxErr)) {
+			// Report cancellation when it prevented startup or stopped the editor.
 			return "", tserr.Aborted(p.Name)
-		default:
-			// Editor failed to start, or died from a signal unrelated
-			// to our cancellation.
-			return "", tserr.Op(&tserr.OpArgs{Op: "run editor", Fn: editorParts[0], Err: err})
 		}
+		// Report the original startup or exit failure.
+		return "", tserr.Op(&tserr.OpArgs{Op: "run editor", Fn: editorParts[0], Err: err})
 	}
 	// Read the edited content from the temporary file
 	editedBytes, err := os.ReadFile(tmpPath)
@@ -142,7 +156,7 @@ func getEditor() ([]string, error) {
 		}
 		// Split the value into words.
 		parts, err := splitEditorCmd(val)
-		// Skip if the value is not a valid editor command.
+		// Report invalid quoting instead of falling back to another editor.
 		if err != nil {
 			return nil, err
 		}
